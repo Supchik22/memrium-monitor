@@ -1,8 +1,12 @@
 //! Memrium Monitor: the processes of the machine and how busy it is, on Chebrium. A thread reads `/proc` once a second
 //! (`memrium_de::sysmon`) and wakes the window; between readings nothing is drawn.
 //! Type to filter the list, Up / Down to choose, Delete to end the process (Shift+Delete forces it).
+//! The pages are picked in a floating sidebar; whatever does not fit the window scrolls with a bar that can be dragged.
 
-use chebrium::app::{self, App, Config, Host};
+use chebrium::app::{self, App, Config, Decorations, Host};
+use chebrium::chrome;
+use chebrium::spring::Spring;
+use chebrium::widgets;
 use chebrium::draw::Align;
 use chebrium::input::{Key, KeyMods};
 use chebrium::ui::{inside, Ui};
@@ -20,7 +24,9 @@ const TOP_H: f32 = 52.0;
 const HEAD_H: f32 = 28.0;
 const ROW_H: f32 = 30.0;
 const BAR_H: f32 = 52.0;
-const SCROLL_KEY: u64 = 90_000;
+const SIDE_W: f32 = 196.0;
+/// the pages in the sidebar: (name, icon)
+const PAGES: [(&str, &str); 2] = [("Processes", "list"), ("Performance", "gauge")];
 /// readings kept for the graphs (one a second)
 const HISTORY: usize = 60;
 
@@ -156,6 +162,11 @@ struct Monitor {
     dirty: bool,
     /// rows (top, bottom) to bring into view on the next frame
     reveal: Option<(f32, f32)>,
+    /// the Performance page scrolls as a whole when its cards do not fit
+    perf_scroll: f32,
+    /// the sidebar's one highlight: x, y, w, h and opacity
+    side_hl: [Spring; 5],
+    side_hl_init: bool,
 }
 
 fn push(hist: &mut Vec<f32>, v: f32) {
@@ -167,7 +178,7 @@ fn push(hist: &mut Vec<f32>, v: f32) {
 
 impl Monitor {
     fn new() -> Monitor {
-        Monitor { rx: None, icons: HashMap::new(), snap: Snapshot::default(), view: Vec::new(), tab: 0, sort: Col::Cpu, desc: true, filter: String::new(), sel: None, scroll: 0.0, note: String::new(), cpu_hist: Vec::new(), mem_hist: Vec::new(), rx_hist: Vec::new(), tx_hist: Vec::new(), temp_hist: Vec::new(), watt_hist: Vec::new(), dgpu_hist: Vec::new(), dirty: true, reveal: None }
+        Monitor { rx: None, icons: HashMap::new(), snap: Snapshot::default(), view: Vec::new(), tab: 0, sort: Col::Cpu, desc: true, filter: String::new(), sel: None, scroll: 0.0, note: String::new(), cpu_hist: Vec::new(), mem_hist: Vec::new(), rx_hist: Vec::new(), tx_hist: Vec::new(), temp_hist: Vec::new(), watt_hist: Vec::new(), dgpu_hist: Vec::new(), dirty: true, reveal: None, perf_scroll: 0.0, side_hl: [Spring::new(0.0, 2200.0, 1.0); 5], side_hl_init: false }
     }
 
     fn rebuild(&mut self) {
@@ -323,62 +334,115 @@ impl App for Monitor {
 
     fn draw(&mut self, ui: &mut Ui<'_>, size: [f32; 2], host: &mut Host) {
         let [w, h] = size;
+        chrome::resize_borders(ui, host, size);
         if self.dirty {
             self.rebuild();
         }
         host.title = None;
-        let (ink, accent) = (ui.ink, ui.accent);
+        let ink = ui.ink;
+        let dark = ink[0] > 0.5;
+        let paper = if dark { [0.0; 3] } else { [1.0; 3] };
+        // the content is a sheet of paper next to the sidebar's floating glass
+        ui.fill([SIDE_W, 0.0, w - SIDE_W, h], 0.0, paper, if dark { 0.32 } else { 0.78 });
 
-        // ---- the tabs
-        let mut tab = self.tab;
-        if ui.segmented([16.0, 10.0, 260.0, 32.0], &["Processes", "Performance"], &mut tab) {
-            self.tab = tab;
-        }
+        // ---- the title row: the page's name and, dimmer, how long the machine has been up and how loaded it is
+        let title = PAGES[self.tab].0;
+        let tx = SIDE_W + 20.0;
+        let base = TOP_H / 2.0 + 5.0;
+        ui.text(tx, base, title, 15.0, true, ink, 0.92, Align::Left);
+        let sub_x = tx + ui.measure(title, 15.0, true) + 12.0;
         let up = format_uptime(self.snap.uptime);
-        ui.text_raw(w - 18.0, TOP_H / 2.0 + 4.5, &format!("Up {up}   Load {:.2}  {:.2}  {:.2}", self.snap.load[0], self.snap.load[1], self.snap.load[2]), 12.0, false, ink, 0.55, Align::Right);
-        ui.fill([0.0, TOP_H - 1.0, w, 1.0], 0.0, ink, 0.08);
+        let sub = format!("Up {up} · Load {:.2}  {:.2}  {:.2}", self.snap.load[0], self.snap.load[1], self.snap.load[2]);
+        // the window's buttons may sit at the right of this row, so the line stops well short of the edge
+        let sub = fit(ui, &sub, 12.0, false, (w - sub_x - 160.0).max(40.0));
+        ui.text_raw(sub_x, base - 0.5, &sub, 12.0, false, ink, 0.5, Align::Left);
 
+        let area = [SIDE_W, TOP_H, w - SIDE_W, h - TOP_H];
         if self.tab == 0 {
-            self.processes(ui, size);
+            self.processes(ui, area);
         } else {
-            self.performance(ui, size);
+            self.performance(ui, area);
         }
-        let _ = (accent, h);
+
+        self.sidebar(ui, h, host);
+        chrome::integrated(ui, host, size, TOP_H, false);
     }
 }
 
 impl Monitor {
-    fn processes(&mut self, ui: &mut Ui<'_>, size: [f32; 2]) {
-        let [w, h] = size;
+    /// The floating panel at the left with a row a page; one highlight glides to the page that is open.
+    fn sidebar(&mut self, ui: &mut Ui<'_>, h: f32, host: &mut Host) {
         let (ink, accent) = (ui.ink, ui.accent);
-        let list = [0.0, TOP_H + HEAD_H, w, (h - TOP_H - HEAD_H - BAR_H).max(ROW_H)];
-        let (cols, name_max) = layout(w);
-
-        // scroll
-        let n = self.view.len();
-        let max_scroll = (n as f32 * ROW_H + 8.0 - list[3]).max(0.0);
-        if ui.scroll != 0.0 && inside(ui.mouse, list) {
-            self.scroll += ui.scroll;
+        let dark = ink[0] > 0.5;
+        let paper = if dark { [0.0; 3] } else { [1.0; 3] };
+        let panel = [8.0, 8.0, SIDE_W - 16.0, h - 16.0];
+        ui.fill(panel, 18.0, paper, if dark { 0.06 } else { 0.42 });
+        ui.fill([panel[0] + 18.0, panel[1], panel[2] - 36.0, 1.0], 0.0, [1.0; 3], if dark { 0.05 } else { 0.5 });
+        let row = |i: usize| [16.0, 56.0 + i as f32 * 36.0, SIDE_W - 32.0, 32.0];
+        for (s, v) in self.side_hl.iter_mut().zip(row(self.tab)) {
+            s.target = v;
         }
-        if let Some((top, bottom)) = self.reveal.take() {
-            if top < self.scroll {
-                self.scroll = top;
-            } else if bottom + 8.0 > self.scroll + list[3] {
-                self.scroll = bottom + 8.0 - list[3];
+        self.side_hl[4].target = 1.0;
+        if !self.side_hl_init {
+            // the first frame puts it in place instead of flying in from the corner
+            self.side_hl_init = true;
+            for s in self.side_hl.iter_mut() {
+                s.snap();
             }
         }
-        self.scroll = self.scroll.clamp(0.0, max_scroll);
-        let scroll = ui.ease(SCROLL_KEY, self.scroll, 18.0);
+        let dt = ui.dt();
+        for s in self.side_hl.iter_mut() {
+            s.update(dt);
+        }
+        host.redraw |= self.side_hl.iter().any(|s| !s.at_rest());
+        let a = self.side_hl[4].x.clamp(0.0, 1.0);
+        let [hx, hy, hw, hh] = [self.side_hl[0].x, self.side_hl[1].x, self.side_hl[2].x.max(0.0), self.side_hl[3].x.max(0.0)];
+        ui.fill([hx, hy, hw, hh], 10.0, ink, 0.09 * a);
+        for (i, (name, icon)) in PAGES.iter().enumerate() {
+            let r = row(i);
+            let here = self.tab == i;
+            let hov = ui.hit(r);
+            let wash = ui.ease(40_000 + i as u64, if hov && !here { 1.0 } else { 0.0 }, 22.0);
+            if wash > 0.01 {
+                ui.fill(r, 10.0, ink, 0.06 * wash);
+            }
+            ui.glyph(r[0] + 18.0, r[1] + r[3] / 2.0, 16.0, icon, accent, 1.0);
+            ui.text(r[0] + 40.0, r[1] + r[3] / 2.0 + 4.8, name, 13.5, here, ink, 0.95, Align::Left);
+            if ui.click && hov && !here {
+                self.tab = i;
+                host.redraw = true;
+            }
+        }
+    }
+    /// The process list in `area` (the content pane under the title row): column header, rows, and a bar at the bottom.
+    fn processes(&mut self, ui: &mut Ui<'_>, area: [f32; 4]) {
+        let [x0, y0, w, h] = area;
+        let (ink, accent) = (ui.ink, ui.accent);
+        // the list stops short of the window's edge, where a press resizes the window instead of taking the scroll bar
+        let list = [x0, y0 + HEAD_H, w - 6.0, (h - HEAD_H - BAR_H).max(ROW_H)];
+        let (mut cols, name_max) = layout(w);
+        for c in cols.iter_mut() {
+            c.1 += x0;
+        }
+
+        // scroll: keyboard moves bring the chosen row into view; the area takes the wheel and the bar's drag
+        let n = self.view.len();
+        if let Some((top, bottom)) = self.reveal.take() {
+            widgets::reveal(&mut self.scroll, top, bottom + 8.0, list[3]);
+        }
+        let area_s = widgets::scroll_area(ui, list, n as f32 * ROW_H + 8.0, &mut self.scroll);
+        let scroll = area_s.offset;
+        // rows leave the bar's lane free when there is a bar
+        let lane = if area_s.scrolls() { widgets::BAR_ZONE - 2.0 } else { 0.0 };
 
         // rows
         let first = (scroll / ROW_H).floor().max(0.0) as usize;
         let last = (((scroll + list[3]) / ROW_H).ceil() as usize + 1).min(n);
         let mut clicked_row = false;
-        ui.push_clip(list);
         for i in first..last {
             let p = self.snap.procs[self.view[i]].clone();
-            let r = [list[0] + 8.0, list[1] - scroll + 4.0 + i as f32 * ROW_H, list[2] - 16.0, ROW_H - 2.0];
-            let hov = ui.hit(r) && inside(ui.mouse, list);
+            let r = [list[0] + 8.0, list[1] - scroll + 4.0 + i as f32 * ROW_H, list[2] - 16.0 - lane, ROW_H - 2.0];
+            let hov = area_s.hit(ui, r);
             let selected = self.sel == Some(p.pid);
             let wash = ui.ease(30_000 + i as u64, if hov { 1.0 } else { 0.0 }, 22.0);
             if selected {
@@ -427,30 +491,30 @@ impl Monitor {
                 self.sel = if selected && ui.double { None } else { Some(p.pid) };
             }
         }
-        ui.pop_clip();
+        area_s.end(ui);
+        // a press on the bar was used up by the area, so a click that reaches here is on the list's bare part
         if ui.click && inside(ui.mouse, list) && !clicked_row {
             self.sel = None;
         }
         if n == 0 {
             let msg = if self.filter.is_empty() { "Reading the processes…" } else { "No process matches" };
-            ui.text(w / 2.0, list[1] + 60.0, msg, 14.0, false, ink, 0.45, Align::Center);
+            ui.text(x0 + w / 2.0, list[1] + 60.0, msg, 14.0, false, ink, 0.45, Align::Center);
         }
 
         // column header (over the rows)
-        ui.fill([0.0, TOP_H, w, HEAD_H], 0.0, [1.0, 1.0, 1.0], 0.0);
-        ui.fill([8.0, TOP_H + HEAD_H - 1.0, w - 16.0, 1.0], 0.0, ink, 0.10);
+        ui.fill([x0 + 8.0, y0 + HEAD_H - 1.0, w - 16.0, 1.0], 0.0, ink, 0.10);
         let mut sort_to = None;
-        let mut heads = vec![(Col::Name, 48.0, Align::Left, 80.0)];
+        let mut heads = vec![(Col::Name, x0 + 48.0, Align::Left, 80.0)];
         heads.extend(cols.iter().map(|&(c, x, a, wd)| (c, x, a, wd)));
         for (col, x, align, width) in heads {
             let label = col.label();
             let rx = if align == Align::Right { x - width } else { x };
-            let hov = ui.hit([rx - 4.0, TOP_H, width + 8.0, HEAD_H]);
+            let hov = ui.hit([rx - 4.0, y0, width + 8.0, HEAD_H]);
             let on = self.sort == col;
-            ui.text(x, TOP_H + 18.5, label, 11.5, true, ink, if on { 0.9 } else if hov { 0.8 } else { 0.5 }, align);
+            ui.text(x, y0 + 18.5, label, 11.5, true, ink, if on { 0.9 } else if hov { 0.8 } else { 0.5 }, align);
             if on {
                 let ax = if align == Align::Right { x - ui.measure(label, 11.5, true) - 10.0 } else { x + ui.measure(label, 11.5, true) + 10.0 };
-                ui.glyph(ax, TOP_H + 14.0, 12.0, if self.desc { "chevron-down" } else { "chevron-up" }, ink, 0.8);
+                ui.glyph(ax, y0 + 14.0, 12.0, if self.desc { "chevron-down" } else { "chevron-up" }, ink, 0.8);
             }
             if ui.click && hov {
                 sort_to = Some(col);
@@ -467,9 +531,9 @@ impl Monitor {
         }
 
         // bottom bar: the filter, the status and the buttons
-        let bar = [0.0, h - BAR_H, w, BAR_H];
+        let bar = [x0, y0 + h - BAR_H, w, BAR_H];
         ui.fill(bar, 0.0, ink, 0.045);
-        ui.fill([0.0, bar[1], w, 1.0], 0.0, ink, 0.08);
+        ui.fill([x0, bar[1], w, 1.0], 0.0, ink, 0.08);
         let total_threads: u32 = self.snap.procs.iter().map(|p| p.threads).sum();
         let status = if !self.note.is_empty() {
             self.note.clone()
@@ -479,9 +543,10 @@ impl Monitor {
             format!("{} processes · {} threads · type to filter", self.snap.procs.len(), total_threads)
         };
         let status = fit(ui, &status, 12.0, false, (w - 360.0).max(60.0));
-        ui.text_raw(18.0, bar[1] + BAR_H / 2.0 + 4.5, &status, 12.0, false, ink, 0.6, Align::Left);
+        ui.text_raw(x0 + 18.0, bar[1] + BAR_H / 2.0 + 4.5, &status, 12.0, false, ink, 0.6, Align::Left);
         let can = self.selected().is_some();
-        let (end, kill) = ([w - 16.0 - 130.0 - 8.0 - 110.0, bar[1] + 10.0, 110.0, 32.0], [w - 16.0 - 130.0, bar[1] + 10.0, 130.0, 32.0]);
+        let right = x0 + w;
+        let (end, kill) = ([right - 16.0 - 130.0 - 8.0 - 110.0, bar[1] + 10.0, 110.0, 32.0], [right - 16.0 - 130.0, bar[1] + 10.0, 130.0, 32.0]);
         if can {
             if ui.button(end, "         End process", false) {
                 self.end_selected(false);
@@ -501,19 +566,24 @@ impl Monitor {
         ui.glyph(kill[0] + 22.0, kill[1] + kill[3] / 2.0, 14.0, "power", b, if can { 1.0 } else { 0.3 });
     }
 
-    fn performance(&mut self, ui: &mut Ui<'_>, size: [f32; 2]) {
-        let [w, h] = size;
+    /// The cards of the Performance page in `area`. They share the height out while there is room; below a sensible
+    /// card height they keep that height and the page scrolls.
+    fn performance(&mut self, ui: &mut Ui<'_>, area: [f32; 4]) {
+        let [x0, y0, w, h] = area;
         let ink = ui.ink;
         let pad = 16.0;
         let cols = if w >= 760.0 { 2.0 } else { 1.0 };
         let cw = (w - pad * (cols + 1.0)) / cols;
-        let top = TOP_H + pad;
-        let avail = h - top - pad;
+        let avail = h - 2.0 * pad;
         let rows = if cols > 1.0 { 3.0 } else { 5.0 };
-        let ch = ((avail - pad * (rows - 1.0)) / rows).max(120.0);
+        let ch = ((avail - pad * (rows - 1.0)) / rows).max(if cols > 1.0 { 190.0 } else { 170.0 });
+        let content = 2.0 * pad + rows * ch + (rows - 1.0) * pad;
+        // the page stops short of the window's edge, where a press resizes the window instead of taking the bar
+        let page = widgets::scroll_area(ui, [x0, y0, w - 6.0, h], content, &mut self.perf_scroll);
+        let top = page.y(pad);
         let card = |i: usize| -> [f32; 4] {
             let (c, r) = if cols > 1.0 { (i as f32 % 2.0, (i / 2) as f32) } else { (0.0, i as f32) };
-            [pad + c * (cw + pad), top + r * (ch + pad), cw, ch]
+            [x0 + pad + c * (cw + pad), top + r * (ch + pad), cw, ch]
         };
 
         // processor
@@ -615,6 +685,7 @@ impl Monitor {
                 ui.text(t[0] + t[2] / 2.0, t[1] + t[3] / 2.0 + 14.0, "Nothing is using energy", 12.5, false, ink, 0.45, Align::Center);
             }
         }
+        page.end(ui);
     }
 
     /// The battery's draw over the last minute, a strip that is amber while the dedicated card is awake, and who keeps it so.
@@ -655,9 +726,12 @@ impl Monitor {
         let name = dgpu.map_or("Dedicated GPU", |g| g.name.as_str());
         let state = if awake { "awake" } else { "asleep" };
         let y1 = strip[1] + strip_h + 16.0;
-        let head = fit(ui, &format!("{name}: {state}"), 12.0, awake, r[2] - 32.0 - 90.0);
+        // the card's name gives way to the share at the right (a long name ran into it)
+        let share_text = format!("awake {:.0}% of the minute", share * 100.0);
+        let share_w = ui.measure_raw(&share_text, 11.5, false);
+        let head = fit(ui, &format!("{name}: {state}"), 12.0, awake, (strip[2] - share_w - 14.0).max(40.0));
         ui.text_raw(strip[0], y1, &head, 12.0, awake, if awake { DGPU } else { ink }, if awake { 1.0 } else { 0.75 }, Align::Left);
-        ui.text_raw(strip[0] + strip[2], y1, &format!("awake {:.0}% of the minute", share * 100.0), 11.5, false, ink, 0.55, Align::Right);
+        ui.text_raw(strip[0] + strip[2], y1, &share_text, 11.5, false, ink, 0.55, Align::Right);
         // the programs holding it open
         let mut holders: Vec<&ProcInfo> = self.snap.procs.iter().filter(|p| p.gpu == GpuUse::Dedicated).collect();
         holders.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(a.pid.cmp(&b.pid)));
@@ -728,5 +802,6 @@ fn graph(ui: &mut Ui<'_>, r: [f32; 4], hist: &[f32], top: f32, colour: [f32; 3])
 }
 
 fn main() {
-    app::run(Config::new("Memrium Monitor", "memrium-monitor").size(960, 620).min_size(640, 380), Monitor::new());
+    // the sidebar takes 196 px, so the window starts wider than before to keep the two card columns and all list columns
+    app::run(Config::new("Memrium Monitor", "memrium-monitor").size(1180, 720).min_size(720, 420).decorations(Decorations::Client), Monitor::new());
 }
