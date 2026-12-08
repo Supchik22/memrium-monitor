@@ -1,5 +1,5 @@
 //! Memrium Monitor: the processes of the machine and how busy it is, on Chebrium. A thread reads `/proc` once a second
-//! (`memrium_de::sysmon`) and wakes the window; between readings nothing is drawn.
+//! (`memrium_core::sysmon`) and wakes the window; between readings nothing is drawn.
 //! Type to filter the list, Up / Down to choose, Delete to end the process (Shift+Delete forces it).
 //! The pages are picked in a floating sidebar; whatever does not fit the window scrolls with a bar that can be dragged.
 
@@ -10,10 +10,10 @@ use chebrium::widgets;
 use chebrium::draw::Align;
 use chebrium::input::{Key, KeyMods};
 use chebrium::ui::{inside, Ui};
-use memrium_de::fsops::human_size;
-use memrium_de::sysmon::{self, format_rate, format_uptime, GpuUse, ProcInfo, Sampler, Snapshot};
+use memrium_core::fsops::human_size;
+use memrium_core::sysmon::{self, format_rate, format_uptime, GpuUse, ProcInfo, Sampler, Snapshot};
 use chebrium::picture::Pic;
-use memrium_de::apps::{self, IconIndex};
+use memrium_core::apps::{self, IconIndex};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     mpsc::{channel, Receiver},
@@ -699,7 +699,7 @@ impl Monitor {
         self.card(ui, r, "Power", &value);
         let strip_h = 10.0;
         let line_h = 20.0;
-        let hybrid = memrium_de::gpu::hybrid(&self.snap.gpus);
+        let hybrid = memrium_core::gpu::hybrid(&self.snap.gpus);
         let below = if hybrid { strip_h + 10.0 + 2.0 * line_h } else { 8.0 };
         let area = [r[0] + 16.0, r[1] + 58.0, r[2] - 32.0, (r[3] - 58.0 - below - 8.0).max(24.0)];
         let peak = self.watt_hist.iter().copied().fold(15.0f32, f32::max);
