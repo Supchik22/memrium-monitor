@@ -502,7 +502,7 @@ impl Monitor {
         }
 
         // column header (over the rows)
-        ui.fill([x0 + 8.0, y0 + HEAD_H - 1.0, w - 16.0, 1.0], 0.0, ink, 0.10);
+        chebrium::widgets::hline(ui, [x0 + 8.0, y0 + HEAD_H - 1.0, w - 16.0, 1.0]);
         let mut sort_to = None;
         let mut heads = vec![(Col::Name, x0 + 48.0, Align::Left, 80.0)];
         heads.extend(cols.iter().map(|&(c, x, a, wd)| (c, x, a, wd)));
@@ -533,7 +533,7 @@ impl Monitor {
         // bottom bar: the filter, the status and the buttons
         let bar = [x0, y0 + h - BAR_H, w, BAR_H];
         ui.fill(bar, 0.0, ink, 0.045);
-        ui.fill([x0, bar[1], w, 1.0], 0.0, ink, 0.08);
+        chebrium::widgets::hline(ui, [x0, bar[1], w, 1.0]);
         let total_threads: u32 = self.snap.procs.iter().map(|p| p.threads).sum();
         let status = if !self.note.is_empty() {
             self.note.clone()
@@ -786,7 +786,7 @@ fn graph(ui: &mut Ui<'_>, r: [f32; 4], hist: &[f32], top: f32, colour: [f32; 3])
     let ink = ui.ink;
     ui.fill(r, 8.0, ink, 0.05);
     for i in 1..4 {
-        ui.fill([r[0], r[1] + r[3] * i as f32 / 4.0, r[2], 1.0], 0.0, ink, 0.06);
+        chebrium::widgets::hline(ui, [r[0], r[1] + r[3] * i as f32 / 4.0, r[2], 1.0]);
     }
     if hist.is_empty() || top <= 0.0 {
         return;
