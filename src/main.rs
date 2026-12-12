@@ -3,6 +3,8 @@
 //! Type to filter the list, Up / Down to choose, Delete to end the process (Shift+Delete forces it).
 //! The pages are picked in a floating sidebar; whatever does not fit the window scrolls with a bar that can be dragged.
 
+mod disks;
+
 use chebrium::app::{self, App, Config, Decorations, Host};
 use chebrium::chrome;
 use chebrium::spring::Spring;
@@ -26,7 +28,7 @@ const ROW_H: f32 = 30.0;
 const BAR_H: f32 = 52.0;
 const SIDE_W: f32 = 196.0;
 /// the pages in the sidebar: (name, icon)
-const PAGES: [(&str, &str); 2] = [("Processes", "list"), ("Performance", "gauge")];
+const PAGES: [(&str, &str); 3] = [("Processes", "list"), ("Performance", "gauge"), ("Disks", "hard-drive")];
 /// readings kept for the graphs (one a second)
 const HISTORY: usize = 60;
 
@@ -165,8 +167,8 @@ struct Monitor {
     /// the Performance page scrolls as a whole when its cards do not fit
     perf_scroll: f32,
     /// the sidebar's one highlight: x, y, w, h and opacity
-    side_hl: [Spring; 5],
-    side_hl_init: bool,
+    side_hl: chebrium::glide::Highlight,
+    disks: disks::Page,
 }
 
 fn push(hist: &mut Vec<f32>, v: f32) {
@@ -178,7 +180,7 @@ fn push(hist: &mut Vec<f32>, v: f32) {
 
 impl Monitor {
     fn new() -> Monitor {
-        Monitor { rx: None, icons: HashMap::new(), snap: Snapshot::default(), view: Vec::new(), tab: 0, sort: Col::Cpu, desc: true, filter: String::new(), sel: None, scroll: 0.0, note: String::new(), cpu_hist: Vec::new(), mem_hist: Vec::new(), rx_hist: Vec::new(), tx_hist: Vec::new(), temp_hist: Vec::new(), watt_hist: Vec::new(), dgpu_hist: Vec::new(), dirty: true, reveal: None, perf_scroll: 0.0, side_hl: [Spring::new(0.0, 2200.0, 1.0); 5], side_hl_init: false }
+        Monitor { rx: None, icons: HashMap::new(), snap: Snapshot::default(), view: Vec::new(), tab: 0, sort: Col::Cpu, desc: true, filter: String::new(), sel: None, scroll: 0.0, note: String::new(), cpu_hist: Vec::new(), mem_hist: Vec::new(), rx_hist: Vec::new(), tx_hist: Vec::new(), temp_hist: Vec::new(), watt_hist: Vec::new(), dgpu_hist: Vec::new(), dirty: true, reveal: None, perf_scroll: 0.0, side_hl: Default::default(), disks: disks::Page::default() }
     }
 
     fn rebuild(&mut self) {
@@ -269,6 +271,7 @@ fn fit(ui: &mut Ui<'_>, text: &str, size: f32, bold: bool, max: f32) -> String {
 
 impl App for Monitor {
     fn start(&mut self, waker: app::Waker) {
+        self.disks.start(waker.clone());
         let (tx, rx) = channel();
         self.rx = Some(rx);
         std::thread::Builder::new()
@@ -296,9 +299,8 @@ impl App for Monitor {
     }
 
     fn tick(&mut self, host: &mut Host) {
-        if self.take_snapshots() {
-            host.redraw = true;
-        }
+        host.redraw |= self.take_snapshots();
+        host.redraw |= self.disks.poll();
     }
 
     fn key(&mut self, key: Key, mods: KeyMods, host: &mut Host) {
@@ -358,10 +360,11 @@ impl App for Monitor {
         ui.text_raw(sub_x, base - 0.5, &sub, 12.0, false, ink, 0.5, Align::Left);
 
         let area = [SIDE_W, TOP_H, w - SIDE_W, h - TOP_H];
-        if self.tab == 0 {
-            self.processes(ui, area);
-        } else {
-            self.performance(ui, area);
+        self.disks.set_open(self.tab == 2);
+        match self.tab {
+            0 => self.processes(ui, area),
+            1 => self.performance(ui, area),
+            _ => self.disks.draw(ui, area),
         }
 
         self.sidebar(ui, h, host);
@@ -379,25 +382,8 @@ impl Monitor {
         ui.fill(panel, 18.0, paper, if dark { 0.06 } else { 0.42 });
         ui.fill([panel[0] + 18.0, panel[1], panel[2] - 36.0, 1.0], 0.0, [1.0; 3], if dark { 0.05 } else { 0.5 });
         let row = |i: usize| [16.0, 56.0 + i as f32 * 36.0, SIDE_W - 32.0, 32.0];
-        for (s, v) in self.side_hl.iter_mut().zip(row(self.tab)) {
-            s.target = v;
-        }
-        self.side_hl[4].target = 1.0;
-        if !self.side_hl_init {
-            // the first frame puts it in place instead of flying in from the corner
-            self.side_hl_init = true;
-            for s in self.side_hl.iter_mut() {
-                s.snap();
-            }
-        }
-        let dt = ui.dt();
-        for s in self.side_hl.iter_mut() {
-            s.update(dt);
-        }
-        host.redraw |= self.side_hl.iter().any(|s| !s.at_rest());
-        let a = self.side_hl[4].x.clamp(0.0, 1.0);
-        let [hx, hy, hw, hh] = [self.side_hl[0].x, self.side_hl[1].x, self.side_hl[2].x.max(0.0), self.side_hl[3].x.max(0.0)];
-        ui.fill([hx, hy, hw, hh], 10.0, ink, 0.09 * a);
+        host.redraw |= self.side_hl.follow(Some(row(self.tab)), ui.dt(), f32::MAX);
+        self.side_hl.paint(ui, 10.0, ink, 0.09);
         for (i, (name, icon)) in PAGES.iter().enumerate() {
             let r = row(i);
             let here = self.tab == i;
@@ -803,5 +789,12 @@ fn graph(ui: &mut Ui<'_>, r: [f32; 4], hist: &[f32], top: f32, colour: [f32; 3])
 
 fn main() {
     // the sidebar takes 196 px, so the window starts wider than before to keep the two card columns and all list columns
-    app::run(Config::new("Memrium Monitor", "memrium-monitor").size(1180, 720).min_size(720, 420).decorations(Decorations::Client), Monitor::new());
+    app::run(Config::new("Memrium Monitor", "memrium-monitor").size(1180, 720).min_size(720, 420).decorations(Decorations::Client), {
+        let mut m = Monitor::new();
+        // `memrium_monitor --disks` opens on that page
+        if std::env::args().any(|a| a == "--disks") {
+            m.tab = 2;
+        }
+        m
+    });
 }
