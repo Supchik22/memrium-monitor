@@ -4,6 +4,7 @@
 //! The pages are picked in a floating sidebar; whatever does not fit the window scrolls with a bar that can be dragged.
 
 mod disks;
+mod webtabs;
 
 use chebrium::app::{self, App, Config, Decorations, Host};
 use chebrium::chrome;
@@ -28,7 +29,7 @@ const ROW_H: f32 = 30.0;
 const BAR_H: f32 = 52.0;
 const SIDE_W: f32 = 196.0;
 /// the pages in the sidebar: (name, icon)
-const PAGES: [(&str, &str); 3] = [("Processes", "list"), ("Performance", "gauge"), ("Disks", "hard-drive")];
+const PAGES: [(&str, &str); 4] = [("Processes", "list"), ("Performance", "gauge"), ("Disks", "hard-drive"), ("Browser Tabs", "globe")];
 /// readings kept for the graphs (one a second)
 const HISTORY: usize = 60;
 
@@ -166,6 +167,7 @@ struct Monitor {
     reveal: Option<(f32, f32)>,
     /// the Performance page scrolls as a whole when its cards do not fit
     perf_scroll: f32,
+    web_scroll: f32,
     /// the sidebar's one highlight: x, y, w, h and opacity
     side_hl: chebrium::glide::Highlight,
     disks: disks::Page,
@@ -180,7 +182,7 @@ fn push(hist: &mut Vec<f32>, v: f32) {
 
 impl Monitor {
     fn new() -> Monitor {
-        Monitor { rx: None, icons: HashMap::new(), snap: Snapshot::default(), view: Vec::new(), tab: 0, sort: Col::Cpu, desc: true, filter: String::new(), sel: None, scroll: 0.0, note: String::new(), cpu_hist: Vec::new(), mem_hist: Vec::new(), rx_hist: Vec::new(), tx_hist: Vec::new(), temp_hist: Vec::new(), watt_hist: Vec::new(), dgpu_hist: Vec::new(), dirty: true, reveal: None, perf_scroll: 0.0, side_hl: Default::default(), disks: disks::Page::default() }
+        Monitor { rx: None, icons: HashMap::new(), snap: Snapshot::default(), view: Vec::new(), tab: 0, sort: Col::Cpu, desc: true, filter: String::new(), sel: None, scroll: 0.0, note: String::new(), cpu_hist: Vec::new(), mem_hist: Vec::new(), rx_hist: Vec::new(), tx_hist: Vec::new(), temp_hist: Vec::new(), watt_hist: Vec::new(), dgpu_hist: Vec::new(), dirty: true, reveal: None, perf_scroll: 0.0, web_scroll: 0.0, side_hl: Default::default(), disks: disks::Page::default() }
     }
 
     fn rebuild(&mut self) {
@@ -364,7 +366,8 @@ impl App for Monitor {
         match self.tab {
             0 => self.processes(ui, area),
             1 => self.performance(ui, area),
-            _ => self.disks.draw(ui, area),
+            2 => self.disks.draw(ui, area),
+            _ => webtabs::draw(ui, area, &mut self.web_scroll),
         }
 
         self.sidebar(ui, h, host);
